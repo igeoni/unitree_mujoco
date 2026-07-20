@@ -34,6 +34,7 @@
 #include "array_safety.h"
 #include "unitree_sdk2_bridge.h"
 #include "param.h"
+#include "physics_joystick.h"
 
 #define MUJOCO_PLUGIN_DIR "mujoco_plugin"
 #define NUM_MOTOR_IDL_GO 20
@@ -620,6 +621,12 @@ __attribute__((used, visibility("default"))) extern "C" void _mj_rosettaError(co
 
 // user keyboard callback
 void user_key_cb(GLFWwindow* window, int key, int scancode, int act, int mods) {
+  // Track held keys for KeyboardJoystick
+  if (param::config.use_joystick == 1 && param::config.joystick_type == "keyboard") {
+    if (act == GLFW_PRESS)        keyboard_state::set(key, true);
+    else if (act == GLFW_RELEASE) keyboard_state::set(key, false);
+  }
+
   if (act==GLFW_PRESS)
   {
     if(param::config.enable_elastic_band == 1) {

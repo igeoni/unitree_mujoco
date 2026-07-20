@@ -4,6 +4,26 @@
 #include <unitree/dds_wrapper/common/unitree_joystick.hpp>
 #include "joystick/joystick.h"
 #include <memory>
+#include <unordered_map>
+#include <mutex>
+#include <GLFW/glfw3.h>
+
+// Shared keyboard state between GLFW key callback and KeyboardJoystick
+namespace keyboard_state {
+    inline std::unordered_map<int, bool> keys;
+    inline std::mutex mtx;
+
+    inline void set(int key, bool pressed) {
+        std::lock_guard<std::mutex> lock(mtx);
+        keys[key] = pressed;
+    }
+
+    inline bool get(int key) {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = keys.find(key);
+        return it != keys.end() && it->second;
+    }
+}
 
 
 class XBoxJoystick : public unitree::common::UnitreeJoystick
@@ -45,6 +65,49 @@ public:
 private:
 	std::unique_ptr<Joystick> js_;
 	int max_value_;
+};
+
+
+// Keyboard-based joystick: reads key state set by GLFW callback
+// Keys: W/A/S/D = left stick, Left/Right arrows = rotate, Enter = start,
+//       Tab = back, Q/E = LB/RB, 1/2/3/4 = A/B/X/Y, Z/C = LT/RT
+class KeyboardJoystick : public unitree::common::UnitreeJoystick
+{
+public:
+    KeyboardJoystick() : unitree::common::UnitreeJoystick() {}
+
+    void update() override
+    {
+        double lx_val = 0.0, ly_val = 0.0, rx_val = 0.0;
+        if (keyboard_state::get(GLFW_KEY_W)) ly_val += 1.0;
+        if (keyboard_state::get(GLFW_KEY_S)) ly_val -= 1.0;
+        if (keyboard_state::get(GLFW_KEY_A)) lx_val -= 1.0;
+        if (keyboard_state::get(GLFW_KEY_D)) lx_val += 1.0;
+        if (keyboard_state::get(GLFW_KEY_LEFT))  rx_val -= 1.0;
+        if (keyboard_state::get(GLFW_KEY_RIGHT)) rx_val += 1.0;
+
+        lx(lx_val);
+        ly(ly_val);
+        rx(rx_val);
+        ry(0.0);
+
+        // D-pad: arrow keys
+        up(keyboard_state::get(GLFW_KEY_UP));
+        down(keyboard_state::get(GLFW_KEY_DOWN));
+        left(keyboard_state::get(GLFW_KEY_LEFT));
+        right(keyboard_state::get(GLFW_KEY_RIGHT));
+
+        start(keyboard_state::get(GLFW_KEY_ENTER));
+        back(keyboard_state::get(GLFW_KEY_TAB));
+        LB(keyboard_state::get(GLFW_KEY_Q));
+        RB(keyboard_state::get(GLFW_KEY_E));
+        A(keyboard_state::get(GLFW_KEY_1));
+        B(keyboard_state::get(GLFW_KEY_2));
+        X(keyboard_state::get(GLFW_KEY_3));
+        Y(keyboard_state::get(GLFW_KEY_4));
+        LT(keyboard_state::get(GLFW_KEY_Z));
+        RT(keyboard_state::get(GLFW_KEY_C));
+    }
 };
 
 

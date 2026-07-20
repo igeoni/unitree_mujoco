@@ -8,6 +8,7 @@
 #include <unitree/dds_wrapper/robots/g1/g1.h>
 #include <unitree/idl/hg/BmsState_.hpp>
 #include <unitree/idl/hg/IMUState_.hpp>
+#include <unitree/idl/hg/PressSensorState_.hpp>
 
 #include <iostream>
 
@@ -31,6 +32,8 @@ public:
                 joystick = std::make_shared<XBoxJoystick>(param::config.joystick_device, param::config.joystick_bits);
             } else if(param::config.joystick_type == "switch") {
                 joystick  = std::make_shared<SwitchJoystick>(param::config.joystick_device, param::config.joystick_bits);
+            } else if(param::config.joystick_type == "keyboard") {
+                joystick = std::make_shared<KeyboardJoystick>();
             } else {
                 std::cerr << "Unsupported joystick type: " << param::config.joystick_type << std::endl;
                 exit(EXIT_FAILURE);
@@ -88,40 +91,46 @@ protected:
     int secondary_imu_gyro_adr_ = -1;
     int secondary_imu_acc_adr_ = -1;
 
+    int left_foot_contact_adr_ = -1;   // kept for potential future use
+    int right_foot_contact_adr_ = -1;
+
+    int left_foot_body_id_  = -1;
+    int right_foot_body_id_ = -1;
+
     std::shared_ptr<unitree::common::UnitreeJoystick> joystick = nullptr;
 
     void _check_sensor()
     {
         num_motor_ = mj_model_->nu;
         dim_motor_sensor_ = MOTOR_SENSOR_NUM * num_motor_;
-    
+
         // Find sensor addresses by name
         int sensor_id = -1;
-        
+
         // IMU quaternion
         sensor_id = mj_name2id(mj_model_, mjOBJ_SENSOR, "imu_quat");
         if (sensor_id >= 0) {
             imu_quat_adr_ = mj_model_->sensor_adr[sensor_id];
         }
-        
+
         // IMU gyroscope
         sensor_id = mj_name2id(mj_model_, mjOBJ_SENSOR, "imu_gyro");
         if (sensor_id >= 0) {
             imu_gyro_adr_ = mj_model_->sensor_adr[sensor_id];
         }
-        
+
         // IMU accelerometer
         sensor_id = mj_name2id(mj_model_, mjOBJ_SENSOR, "imu_acc");
         if (sensor_id >= 0) {
             imu_acc_adr_ = mj_model_->sensor_adr[sensor_id];
         }
-        
+
         // Frame position
         sensor_id = mj_name2id(mj_model_, mjOBJ_SENSOR, "frame_pos");
         if (sensor_id >= 0) {
             frame_pos_adr_ = mj_model_->sensor_adr[sensor_id];
         }
-        
+
         // Frame velocity
         sensor_id = mj_name2id(mj_model_, mjOBJ_SENSOR, "frame_vel");
         if (sensor_id >= 0) {
@@ -145,6 +154,24 @@ protected:
         if (sensor_id >= 0) {
             secondary_imu_acc_adr_ = mj_model_->sensor_adr[sensor_id];
         }
+
+        // Foot contact touch sensors
+        sensor_id = mj_name2id(mj_model_, mjOBJ_SENSOR, "left_foot_contact");
+        if (sensor_id >= 0) {
+            left_foot_contact_adr_ = mj_model_->sensor_adr[sensor_id];
+        }
+
+        sensor_id = mj_name2id(mj_model_, mjOBJ_SENSOR, "right_foot_contact");
+        if (sensor_id >= 0) {
+            right_foot_contact_adr_ = mj_model_->sensor_adr[sensor_id];
+        }
+
+        // Body IDs for cfrc_ext-based foot force reading
+        left_foot_body_id_  = mj_name2id(mj_model_, mjOBJ_BODY, "left_ankle_roll_link");
+        right_foot_body_id_ = mj_name2id(mj_model_, mjOBJ_BODY, "right_ankle_roll_link");
+
+        std::printf("[foot_contact] left_body=%d  right_body=%d\n",
+                    left_foot_body_id_, right_foot_body_id_);
     }
 };
 
@@ -273,6 +300,8 @@ public:
         bmsstate->msg_.soc() = 100;
 
         secondary_imustate = std::make_unique<IMUState_t>("rt/secondary_imu");
+
+        foot_contact_state = std::make_unique<PressSensorState_t>("rt/foot_contact");
     }
 
     void run() override
@@ -312,12 +341,64 @@ public:
             secondary_imustate->unlockAndPublish();
         }
 
+        // foot contact state — pressure()[0]: left, pressure()[1]: right
+        // True geometric contact (not force-derived): scan MuJoCo's active contact
+        // list and check whether any contact geom belongs to the foot body. This
+        // reflects whether the foot is actually touching something, independent
+        // of contact force magnitude.
+        if (foot_contact_state->trylock()) {
+            bool left_contact = false, right_contact = false;
+            for (int i = 0; i < mj_data_->ncon; ++i) {
+                const mjContact &c = mj_data_->contact[i];
+                int body1 = mj_model_->geom_bodyid[c.geom1];
+                int body2 = mj_model_->geom_bodyid[c.geom2];
+                if (left_foot_body_id_ >= 0 &&
+                    (body1 == left_foot_body_id_ || body2 == left_foot_body_id_))
+                    left_contact = true;
+                if (right_foot_body_id_ >= 0 &&
+                    (body1 == right_foot_body_id_ || body2 == right_foot_body_id_))
+                    right_contact = true;
+            }
+
+            // Debounce: at the contact boundary the solver's dist oscillates by a
+            // few micrometers step-to-step (foot resting exactly on the ground
+            // plane gets pushed out, then falls back in), so raw membership in
+            // mj_data_->contact[] flickers even while the foot is genuinely
+            // planted. Latch "contact" instantly, but only clear it after
+            // kContactOffDebounce consecutive steps with no contact, so a single
+            // solver hiccup can't be read as a liftoff.
+            constexpr int kContactOffDebounce = 5;
+            if (left_contact) {
+                left_contact_debounced_  = true;
+                left_off_count_ = 0;
+            } else if (++left_off_count_ >= kContactOffDebounce) {
+                left_contact_debounced_ = false;
+            }
+            if (right_contact) {
+                right_contact_debounced_ = true;
+                right_off_count_ = 0;
+            } else if (++right_off_count_ >= kContactOffDebounce) {
+                right_contact_debounced_ = false;
+            }
+
+            foot_contact_state->msg_.pressure()[0] = left_contact_debounced_  ? 1.0f : 0.0f;
+            foot_contact_state->msg_.pressure()[1] = right_contact_debounced_ ? 1.0f : 0.0f;
+            foot_contact_state->unlockAndPublish();
+        }
+
         // In practice, bmsstate is sent at a low frequency; here it is sent with the main loop
         bmsstate->unlockAndPublish();
     }
 
-    using BmsState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::BmsState_>;
-    using IMUState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::IMUState_>;
-    std::unique_ptr<BmsState_t> bmsstate;
-    std::unique_ptr<IMUState_t> secondary_imustate;
+    using BmsState_t       = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::BmsState_>;
+    using IMUState_t       = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::IMUState_>;
+    using PressSensorState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::PressSensorState_>;
+    std::unique_ptr<BmsState_t>         bmsstate;
+    std::unique_ptr<IMUState_t>         secondary_imustate;
+    std::unique_ptr<PressSensorState_t> foot_contact_state;
+
+    bool left_contact_debounced_  = false;
+    bool right_contact_debounced_ = false;
+    int  left_off_count_  = 0;
+    int  right_off_count_ = 0;
 };
